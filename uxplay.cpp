@@ -2953,6 +2953,7 @@ int main (int argc, char *argv[]) {
                 if (pos != std::string::npos) {
                     lang.erase(pos);
                 }
+                std::replace(lang.begin(), lang.end(), '_', '-');
             }
         }
     }

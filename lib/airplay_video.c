@@ -54,6 +54,7 @@ struct airplay_video_s {
     char *language_name;
     char *language_code;
     const char *lang;
+    bool subtitles;
     int next_uri;
     int FCUP_RequestID;
     float start_position_seconds;
@@ -86,6 +87,8 @@ airplay_video_t *airplay_video_init(raop_t *raop, unsigned short http_port, cons
     strcat(airplay_video->local_uri_prefix, uri);
     strcat(airplay_video->local_uri_prefix, port);
 
+
+    airplay_video->subtitles = false;
     airplay_video->raop = raop;
     airplay_video->FCUP_RequestID = 0;
     airplay_video->apple_session_id = NULL;
@@ -300,226 +303,328 @@ void store_master_playlist(airplay_video_t *airplay_video, char *master_playlist
     airplay_video->master_playlist = master_playlist;
 }
 
-typedef struct language_s {
-    const char *start;
-    int len;
-    bool is_default;
-    char code[6];
-    char *name;
-} language_t;
+typedef struct slice_s{
+  const char *first;
+  const char *last;
+  bool delete;
+  char type;
+} slice_t;
 
-language_t* master_playlist_process_language(const char * data, int *slices, int *language_count) {
-    *language_count = 0;
-    const char *ptr = data;
-    int count = 0, count1 = 0;
-    while (ptr) {
-        ptr = strstr(ptr,"#EXT-X-MEDIA:URI=");
-        if(!ptr) {
-            break;
+char * list_languages(const char *master_playlist, int n_slice, slice_t *slice, char type, int *nlang, char **default_lang)  {
+    char * list = NULL;
+    *default_lang = NULL;
+    const char *lang = NULL;
+    size_t len = 0;
+    int count = 0;
+    for (int i = 0; i < n_slice ; i++) {
+        if (slice[i].type != type) {
+            continue;
         }
-        ptr = strstr(ptr, "LANGUAGE=");
-        if(!ptr) {
-            break;
+        lang = strstr(slice[i].first, "LANGUAGE=\"");
+        if (lang && lang < slice[i].last) {
+            lang = strchr(lang, '"');
+            lang++;
+            len += strchr(lang, '"') - lang + 1;
         }
-        ptr = strstr(ptr,"YT-EXT-AUDIO-CONTENT-ID=");
-        if(!ptr) {
-            break;
-        }
-        count++;
     }
-    if (count == 0) {
+
+    if (len == 0) {
         return NULL;
     }
-    language_t *languages = (language_t *) calloc(count + 2, sizeof(language_t));
-    size_t length = 0;
-    ptr = data;
-    for (int i = 1; i <= count; i++) {
-        const char *end;
-        int len_name;
-        if (!(ptr = strstr(ptr, "#EXT-X-MEDIA"))) {
-            break;
-        }
-        if (i == 1) {
-            length = (int) (ptr - data);
-            languages[0].start = data;
-            languages[0].len = length;
-            *languages[0].code = '\0';
-            languages[0].name = NULL;
-        }
-        languages[i].start = ptr;
 
-	    if (!(ptr = strstr(ptr, "DEFAULT="))) {
-            break;
+    list = (char *) calloc(len + 1, sizeof(char));
+    char *pos = list;
+    for (int i = 0; i < n_slice ; i++) {
+        if (slice[i].type != type) {
+            continue;
         }
-	    ptr += strlen("DEFAULT=");
-	    languages[i].is_default = !strncmp(ptr, "YES", strlen("YES"));
-	    if (!(ptr = strstr(ptr, "NAME="))) {
-            break;
+        lang = strstr(slice[i].first, "LANGUAGE=\"");
+	char *default_choice = strstr(slice[i].first, "DEFAULT=YES");
+        default_choice = default_choice < slice[i].last ? default_choice : NULL;
+        if (lang && lang < slice[i].last) {
+            lang = strchr(lang, '"');
+            lang++;
+            len = strchr(lang, '"') - lang;
+            memcpy(pos, lang, len);
+            if (pos == strstr(list, pos)) {
+                if (default_choice) {
+                    *default_lang = calloc(len + 1, sizeof(char));  /* must be freed*/
+                    memcpy(*default_lang, lang, len);
+                }
+	        pos += len;
+	        *pos = ',';
+		count++;
+                pos++;
+            } else {
+                memset(pos, 0, len);
+            }
         }
-	    ptr += strlen("NAME=");
-	    end = strchr(++ptr,'"');
-	    if (!end) {
-            break;
-        }
-	    len_name = end - ptr;
-	    languages[i].name = (char *) calloc(len_name + 1, sizeof(char));
-	    memcpy(languages[i].name, ptr, len_name *sizeof(char));
-	    if (!(ptr = strstr(ptr, "LANGUAGE="))) {
-            break;
-        }
-        if (!(ptr = strchr(ptr,'"'))) {
-            break;
-        }
-        if (!(end = strchr(++ptr,'"'))) {
-            break;
-        }
-        strncpy(languages[i].code, ptr, end - ptr);
-        if (!(ptr = strchr(ptr,'\n'))) {
-            break;
-        }
-        count1++;
-        languages[i].len = (int) (ptr + 1 - languages[i].start);
-	    length += languages[i].len;
     }
-    assert (count1 == count);
+
     
-    languages[count + 1].start = ++ptr;
-    languages[count + 1].len = strlen(ptr);
-    *languages[count + 1].code = '\0';
-    languages[count + 1].name = NULL;
+    *nlang = count;
+    return list;   /* must be free'd */
+}
 
-    length += languages[count + 1].len;
-    assert(length == strlen(data));
-    *slices = count + 2;
-
-    int copies = 0;
-    for (int i = 1; i < count; i++) {
-        if (!strcmp(languages[i].code, languages[1].code)) {
-            copies++;
-        }
-     }
-
-    *language_count = count/copies;
-    assert(count == *language_count * copies);
-
-    /* verify expected structure of language choice information */
-    for (int i = 1; i <= count; i++) {
-  	int j = i - *language_count;
-        if (j > 0) {
-            assert (!strcmp(languages[i].code, languages[j].code));
+char **unpack_list(char *list, char sepchar, int *list_count) {
+    /* Unpacks a list "aa,bb,cc," or "aa,bb,cc" where here sepchar = ','.
+       Returns a  list of null-terminated strings
+       char **unpacked_list = {"aa", "bb", "cc"}
+       (which must be freed by user).   Note: instances of sepchar in
+       list are overwritten with '\0'.  
+       unpacked_list cannot be used after list is freed. */
+    int count = 0;
+    char *ptr = list;
+    while (ptr) {
+        ptr = strchr(ptr, sepchar);
+        if (ptr) {
+            ptr++;
+            count++;
+            ptr = *ptr ? ptr : NULL;
+        } else {
+            count++;
         }
     }
-    return languages;
+    *list_count = count;
+    if (!count) {
+        return NULL;
+    }
+    char **unpacked_list = (char **) calloc(count, sizeof(char*));
+    ptr = list;
+    for (int i = 0 ; i < count; i++){
+        unpacked_list[i] = ptr;
+        ptr = strchr(ptr, sepchar);
+        if (ptr) {
+            *ptr = '\0';
+            ptr++;
+        }
+    }
+    return unpacked_list;
+}
+
+
+
+#define MAX_CODE_LEN 16
+
+/**
+ * Finds the best available language based on user preferences.
+ * 
+ * @param preferred Array of preferred language codes, ordered by preference.
+ * @param pref_count Number of elements in the preferred array.
+ * @param available Array of available language codes.
+ * @param avail_count Number of elements in the available array.
+ * @param default_lang The fallback language to return if no match is found.
+ * @return Pointer to the best available language string, or default_lang.
+ */
+const char* match_language(const char* preferred[], size_t pref_count,
+                           const char* available[], size_t avail_count,
+                           const char* default_lang) 
+{
+    char buffer[MAX_CODE_LEN];
+
+    // Loop through each preferred language in order of priority
+    for (size_t i = 0; i < pref_count; i++) {
+        const char* current_pref = preferred[i];
+        if (!current_pref) continue;
+
+        // Copy to a mutable buffer to safely truncate subtags
+        strncpy(buffer, current_pref, MAX_CODE_LEN - 1);
+        buffer[MAX_CODE_LEN - 1] = '\0';
+
+        // Truncation loop (e.g., "en-US-ca" -> "en-US" -> "en")
+        while (strlen(buffer) > 0) {
+            // Check current state of buffer against all available languages
+            for (size_t j = 0; j < avail_count; j++) {
+                if (strcasecmp(buffer, available[j]) == 0) {
+                    return available[j]; // Match found! Return the original pointer
+                }
+            }
+
+            // Find the rightmost hyphen to strip the next subtag
+            char* last_hyphen = strrchr(buffer, '-');
+            if (last_hyphen != NULL) {
+                *last_hyphen = '\0'; // Truncate at the hyphen
+            } else {
+                break; // No more subtags left to strip
+            }
+        }
+    }
+
+    // Return global fallback if no preferences matched any available tags
+    return default_lang;
+}
+
+slice_t *master_playlist_slicer(const char *master_playlist, airplay_video_t *airplay_video, int *slices) {
+    int count = 0;
+    const char *ptr = master_playlist;
+    const char *type = NULL;
+    size_t len = strlen(airplay_video->lang);
+    char *lang = (char *) calloc(len + 1, sizeof(char));
+    memcpy(lang, airplay_video->lang, len);
+    int nlang;
+    char **lang_list = unpack_list(lang, ':', &nlang);
+    printf("%d prefered languages: %s\n", nlang, lang);
+
+    while (ptr) {
+        ptr = strchr(ptr + 1, '\n');
+        if (ptr) {
+            count++;
+        }
+    }
+    *slices = count;
+    /* count is number of lines ending with '\n' in playlist */ 
+
+    slice_t *slice = (slice_t *) calloc(count, sizeof(slice_t));
+    ptr = master_playlist;
+    int index = 0;
+    while (index < count) {
+        slice[index].delete = false;
+        slice[index].first = ptr;
+        slice[index].last = (char *) strchr(slice[index].first,'\n');
+        ptr  = slice[index].last + 1;
+        type = strstr(slice[index].first,"TYPE=");
+        if (type) {
+            type = type < slice[index].last ? type : NULL;
+        }
+        if (type) {
+            type += strlen("TYPE=");
+            if (!strncmp(type, "AUDIO", strlen("AUDIO"))) {
+	        slice[index].type = 'a';
+            } else if (!strncmp(type, "SUBTITLES", strlen("SUBTITLES"))) {
+	        slice[index].type = 's';
+            } else if (!strncmp(type, "VIDEO", strlen("VIDEO"))) {
+                slice[index].type = 'v';
+            } else if (!strncmp(type, "CLOSED-CAPTIONS", strlen("CLOSED-CAPTIONS"))) {
+                slice[index].type = 'c';
+            } else {
+                printf("invalid EXT-X-MEDIA tag  TYPE=%s",type);
+                exit(1);
+           }
+        } else {
+            slice[index].type = '\0';
+        }
+        index++;
+    }
+    
+    // audio  language choices
+    int n_audio = 0, n2;
+    char *default_audio = NULL;
+    char **audio_list = NULL;
+    const char *selected_audio = NULL;
+    char *audio_str = list_languages(master_playlist, count, slice, 'a', &n_audio, &default_audio);
+    if (n_audio) {
+        printf("available %d AUDIO languages: %s DEFAULT %s\n", n_audio, audio_str, default_audio);
+        audio_list = unpack_list(audio_str, ',', &n2);
+        assert (n2 == n_audio);
+
+        selected_audio = match_language((const char **) lang_list, (size_t) nlang,
+                                              (const char **) audio_list, (size_t) n_audio,
+                                              (const char*) default_audio) ;
+        printf("AUDIO language SELECTED %s\n", selected_audio);
+    } else {
+        airplay_video->subtitles = true;
+    }
+
+    // subtitle language choices
+    int n_sbtl = 0;
+    char *default_subtitles = NULL;
+    char **subtitle_list = NULL;
+    const char *selected_subtitles = NULL;
+    char *subtitle_str = list_languages(master_playlist, count, slice, 's', &n_sbtl, &default_subtitles);
+    if (n_sbtl){
+        printf("available %d SUBTITLES languages %s DEFAULT %s \n", n_sbtl, subtitle_str, default_subtitles ? default_subtitles : "(no default choice)");
+        subtitle_list = unpack_list(subtitle_str, ',', &n2);
+	if (!default_subtitles) {
+	  default_subtitles = (char *) calloc(strlen(subtitle_list[0]) + 1 , sizeof(char));
+	  memcpy(default_subtitles, subtitle_list[0], strlen(subtitle_list[0]));
+	}
+        assert (n2 == n_sbtl);
+
+        selected_subtitles = match_language((const char **) lang_list, (size_t) nlang,
+                                              (const char **) subtitle_list, (size_t) n_sbtl,
+                                              (const char*) default_subtitles) ;
+       printf("SUBTITLE language SELECTED %s\n", selected_subtitles);
+    }
+
+    for (int i = 0; i < count ; i++) {
+        const char *selected = NULL;
+        switch (slice[i].type) {
+        case 'a':
+            selected = selected_audio; 
+            break;
+        case 's':
+            selected = selected_subtitles;
+            break;
+        default:
+            break;
+        }
+        if (!selected) {
+            continue;
+        }
+        const char *language =  strstr(slice[i].first, "LANGUAGE=\"");
+        if (language) {
+            language = strchr(language, '"') + 1;
+            language = language < slice[i].last ? language : NULL;
+        }
+        if (language) {
+            size_t len = strchr(language, '"') - language;
+            if (strncmp(language, selected, len)) {
+                slice[i].delete = true;
+            }
+        }
+    }
+
+    if (n_audio) {
+        free (audio_list);
+        free (audio_str);
+        if (default_audio) {
+	    free (default_audio);
+        }
+    }
+      
+    if (n_sbtl) {
+        free (subtitle_list);
+        free (subtitle_str);
+        if (default_subtitles) {
+	    free (default_subtitles);
+        }
+    }
+    
+    free (lang_list);
+    free (lang);
+    return slice;
 }
 
 char * select_master_playlist_language(airplay_video_t *airplay_video, char *master_playlist) {
-    int language_count, slices;  
-    language_t *languages;
     assert(master_playlist);
-    if (!(languages = master_playlist_process_language(master_playlist,
-                                                       &slices, &language_count))) {
-        return master_playlist;
+    /* filter out unwanted language renderings (AUDIO, SUBTITLES)  from  master playlist */
+    int n_slice;  
+    char *new_master_playlist = master_playlist;
+    slice_t *slices = master_playlist_slicer(master_playlist, airplay_video, &n_slice);
+    size_t removed = 0;
+    for (int i = 0; i < n_slice; i++) {
+      if (slices[i].delete) {
+	removed += slices[i].last - slices[i].first + 1;
+      }
     }
-
-    /* audio is offered in multiple languages */ 
-
-    char *code = NULL;
-    char *name = NULL;
-
-    assert(airplay_video);
-    printf("%d available languages:\n\n", language_count);
-    int i_default = -1;
-    
-    const char *language_name = get_language_name(airplay_video);
-    for (int i = 1; i <= language_count; i ++) {
-        if (language_name) {
-            if (!strcmp(language_name, languages[i].name)) {
-                i_default = i;
-            }
-        } else if (languages[i].is_default) {
-            i_default = i;
-        }
-        printf("%2d %-5.5s \"%s\" %s\n",i, languages[i].code, languages[i].name, (languages[i].is_default ? "(DEFAULT)" : ""));
+    if (removed) {
+      size_t newlen = strlen(master_playlist)  - removed + 1;
+      new_master_playlist = (char *) malloc(newlen * sizeof(char));
+      char *ptr = new_master_playlist;
+      for (int i = 0; i < n_slice; i++) {
+	if (slices[i].delete) {
+	  continue;
+	}
+	newlen = slices[i].last - slices[i].first + 1;
+	memcpy(ptr, slices[i].first, newlen);
+	ptr += newlen;
+      }
+      ptr++;
+      *ptr = '\0';
+      assert(strlen(master_playlist) == strlen(new_master_playlist) + removed);
+      free (master_playlist);
     }
-    printf("\n");
-    assert(i_default >= 0);
-
-    const char *ptrc = airplay_video->lang;;
-    code = NULL;
-    name = NULL;
-    while (ptrc){
-        for (int i = 1; i <= language_count; i++) {
-            if (!strncmp(languages[i].code, ptrc, 2)) {
-                code = languages[i].code;
-                name = languages[i].name;
-                printf("language choice: %s \"%s\" (based on prefered languages list %s)\n\n",
-                       code, name,  airplay_video->lang);
-                break;
-            }
-        }
-        if (code) {
-            break;
-        }
-        ptrc = strchr(ptrc,':');
-        if(ptrc) {
-            ptrc++;
-            if (strlen(ptrc) < 2) {
-                break;
-            }
-        }
-    }
-
-    if (!code) {
-        code = languages[i_default].code;
-        name = languages[i_default].name; 
-        if (airplay_video->lang) {
-            printf("no match with prefered language list %s\n", airplay_video->lang);
-        }
-        if (language_name) {
-            printf("using HLS-specified language choice: %s \"%s\"\n\n", code, name); 
-        } else {
-            printf("using default language choice: %s \"%s\"\n\n", code, name);
-        }
-    } 
-
-    /* update stored language code, name if changed */
-    if (name != language_name) {   /* compare addresses */
-        size_t len = strlen(name);
-        char *new_language_name = (char *) calloc(len + 1, sizeof(char));
-        char *new_language_code = (char *) calloc(len + 1, sizeof(char));
-        if (!new_language_name || !new_language_code) {
-            printf("Memory allocation failure (new_language_name/code\n");
-            exit (1);
-        }
-        memcpy(new_language_name, name, len);
-        set_language_name(airplay_video, new_language_name, len);
-        len = strlen(code);
-        memcpy(new_language_code, code, len);
-        set_language_code(airplay_video, new_language_code, len);
-    }
-    
-    int len = 0;
-    for (int i = 0; i < slices; i++) {
-        if (strlen(languages[i].code) == 0 || !strcmp(languages[i].code, code)) {
-            len += languages[i].len;	
-        }
-    }
-    char *new_master_playlist = (char *) calloc(len + 1, sizeof(char));
-
-    char *ptr = new_master_playlist;
-    for (int i = 0; i < slices; i++) {
-        if (strlen(languages[i].code) == 0 || !strcmp(languages[i].code, code)) {
-            strncpy(ptr, languages[i].start, languages[i].len);
-            ptr += languages[i].len;
-        }
-    }
-
-    for (int i = 1; i <= slices - 2 ; i++) {
-        free (languages[i].name);
-    }
-    free (languages);
-    free (master_playlist);
-    
+    free(slices);
     return new_master_playlist;
 }
 
